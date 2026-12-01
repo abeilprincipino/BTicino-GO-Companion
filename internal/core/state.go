@@ -258,8 +258,6 @@ func transitionError(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalidTransition, fmt.Sprintf(format, args...))
 }
 
-// clearRingOf ends the physical ring of the entrypoint whose call this
-// companion answered or hung up, ahead of the bus frame that would clear it.
 // retargetRing moves to to whatever in state belongs to from: the ring, the
 // call it started and the preview of its stream.
 func retargetRing(state *State, from, to EntrypointID) {
@@ -284,6 +282,8 @@ func retargetRing(state *State, from, to EntrypointID) {
 	}
 }
 
+// clearRingOf ends the physical ring of the entrypoint whose call this
+// companion answered or hung up, ahead of the bus frame that would clear it.
 func clearRingOf(state *State, entrypointID EntrypointID) {
 	if state.PhysicalRing != nil && state.PhysicalRing.EntrypointID == entrypointID {
 		state.PhysicalRing = nil
