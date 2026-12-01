@@ -132,6 +132,7 @@ type System struct {
 	UpdateChannel   string             `yaml:"update_channel"`
 	Services        map[string]Service `yaml:"services"`
 	RingAttribution RingAttribution    `yaml:"ring_attribution"`
+	WiFi            WiFi               `yaml:"wifi"`
 }
 
 // RingAttribution lets the companion learn, on an installation with several
@@ -153,6 +154,21 @@ func (r RingAttribution) MaxWait() time.Duration {
 	return time.Duration(r.MaxWaitMS) * time.Millisecond
 }
 
+// Wi-Fi power save choices. WiFiPowerSaveUnset leaves the driver's own
+// setting alone; the other two are kept applied by the companion.
+const (
+	WiFiPowerSaveUnset = ""
+	WiFiPowerSaveOn    = "on"
+	WiFiPowerSaveOff   = "off"
+)
+
+// WiFi holds the settings the companion keeps applied to the intercom's
+// Wi-Fi interface.
+type WiFi struct {
+	// PowerSave is WiFiPowerSaveUnset, WiFiPowerSaveOn or WiFiPowerSaveOff.
+	PowerSave string `yaml:"power_save,omitempty" json:"power_save"`
+}
+
 type persistedAuth struct {
 	HomeAssistant Auth  `yaml:"home_assistant"`
 	WebUI         WebUI `yaml:"webui"`
@@ -167,6 +183,9 @@ type persistedSystem struct {
 	// RingAttribution is left out while it has its default values, so a
 	// config.yaml stays readable by builds older than it.
 	RingAttribution RingAttribution `yaml:"ring_attribution,omitempty"`
+	// WiFi is left out while it has its default values, so a config.yaml
+	// stays readable by builds older than it.
+	WiFi WiFi `yaml:"wifi,omitempty"`
 }
 
 // persistedUpdates omits a stable channel: the loader rejects unknown keys, so
@@ -342,7 +361,7 @@ func Load(path string) (Config, error) {
 		Auth:    persisted.Auth.HomeAssistant,
 		WebUI:   persisted.Auth.WebUI,
 		Logging: persisted.Logging,
-		System:  System{RebootEnabled: persisted.System.Reboot.Enabled, UpdateEnabled: persisted.System.Updates.Enabled, UpdateExposed: persisted.System.Updates.Exposed, UpdateChannel: persisted.System.Updates.Channel, Services: persisted.System.Services, RingAttribution: persisted.System.RingAttribution},
+		System:  System{RebootEnabled: persisted.System.Reboot.Enabled, UpdateEnabled: persisted.System.Updates.Enabled, UpdateExposed: persisted.System.Updates.Exposed, UpdateChannel: persisted.System.Updates.Channel, Services: persisted.System.Services, RingAttribution: persisted.System.RingAttribution, WiFi: persisted.System.WiFi},
 		HomeKit: persisted.HomeKit,
 	}
 
@@ -634,6 +653,10 @@ func Validate(cfg Config) error {
 		return fmt.Errorf("ring attribution wait must be 0 (default) or %d-%d milliseconds", MinRingAttributionMaxWaitMS, MaxRingAttributionMaxWaitMS)
 	}
 
+	if powerSave := cfg.System.WiFi.PowerSave; powerSave != WiFiPowerSaveUnset && powerSave != WiFiPowerSaveOn && powerSave != WiFiPowerSaveOff {
+		return fmt.Errorf("invalid wifi power save %q", powerSave)
+	}
+
 	return nil
 }
 
@@ -679,7 +702,7 @@ func encode(cfg Config) ([]byte, error) {
 		Auth:    persistedAuth{HomeAssistant: cfg.Auth, WebUI: cfg.WebUI},
 		System: persistedSystem{Reboot: struct {
 			Enabled bool `yaml:"enabled"`
-		}{Enabled: cfg.System.RebootEnabled}, Updates: persistedUpdates{Enabled: cfg.System.UpdateEnabled, Exposed: cfg.System.UpdateExposed, Channel: persistedChannel(cfg.System.UpdateChannel)}, Services: cfg.System.Services, RingAttribution: cfg.System.RingAttribution},
+		}{Enabled: cfg.System.RebootEnabled}, Updates: persistedUpdates{Enabled: cfg.System.UpdateEnabled, Exposed: cfg.System.UpdateExposed, Channel: persistedChannel(cfg.System.UpdateChannel)}, Services: cfg.System.Services, RingAttribution: cfg.System.RingAttribution, WiFi: cfg.System.WiFi},
 		HomeKit: cfg.HomeKit,
 	})
 	if err != nil {
