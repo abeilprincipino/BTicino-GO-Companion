@@ -50,6 +50,7 @@ type Server struct {
 	update        UpdateControl
 	call          CallControl
 	guiRinger     GUIRingerControl
+	wifi          WiFiControl
 	diagnostics   interface {
 		Snapshot() diagnostics.Snapshot
 		Refresh(context.Context)
@@ -84,6 +85,7 @@ func (s *Server) SetRuntime(v RuntimeControl)         { s.runtime = v }
 func (s *Server) SetUpdate(v UpdateControl)           { s.update = v }
 func (s *Server) SetCall(v CallControl)               { s.call = v }
 func (s *Server) SetGUIRinger(v GUIRingerControl)     { s.guiRinger = v }
+func (s *Server) SetWiFi(v WiFiControl)               { s.wifi = v }
 func (s *Server) SetDiagnostics(v interface {
 	Snapshot() diagnostics.Snapshot
 	Refresh(context.Context)
@@ -114,6 +116,8 @@ func (s *Server) Handler() http.Handler {
 	s.handleProtected(mux, "POST", "/api/v3/system/update/check", s.systemUpdateCheck)
 	s.handleProtected(mux, "POST", "/api/v3/system/update/stage", s.systemUpdateStage)
 	s.handleProtected(mux, "POST", "/api/v3/system/update/install", s.systemUpdateInstall)
+	s.handleProtected(mux, "POST", "/api/v3/system/wifi/power_save/enable", s.enableWiFiPowerSave)
+	s.handleProtected(mux, "POST", "/api/v3/system/wifi/power_save/disable", s.disableWiFiPowerSave)
 	s.handleProtected(mux, "POST", "/api/v3/system/reboot", s.systemReboot)
 	s.handleProtected(mux, "POST", "/api/v3/system/services/{name}/restart", s.systemServiceRestart)
 
@@ -432,6 +436,12 @@ func (s *Server) currentPayload() StateDTO {
 
 	dto.Device.Firmware = diagnostic.OpenWebNet.Firmware
 	dto.Device.Hardware = diagnostic.OpenWebNet.Hardware
+
+	if s.wifi != nil {
+		if status, ok := s.wifi.Status(); ok {
+			dto.SystemControl.WiFi = &status
+		}
+	}
 
 	if s.update != nil {
 		if update, err := s.update.Status(context.Background()); err == nil {

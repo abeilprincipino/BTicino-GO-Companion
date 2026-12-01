@@ -4,6 +4,7 @@ import (
 	"bticino-go-companion/internal/core"
 	"bticino-go-companion/internal/media"
 	"bticino-go-companion/internal/system"
+	"bticino-go-companion/internal/wifi"
 	"context"
 	"os"
 	"time"
@@ -61,6 +62,16 @@ type RingClipControl interface {
 type CallControl interface {
 	Answer(ctx context.Context) error
 	Hangup(ctx context.Context) error
+}
+
+// WiFiControl keeps the power save of the intercom's Wi-Fi interface; see
+// internal/wifi.
+type WiFiControl interface {
+	// Status is the state last read, false when there is no interface that
+	// supports power save requests.
+	Status() (wifi.Status, bool)
+	// Set saves the choice and applies it.
+	Set(enabled bool) error
 }
 
 // GUIRingerControl answers the intercom display's own requests for the ringer

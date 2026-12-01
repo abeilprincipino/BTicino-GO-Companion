@@ -20,6 +20,7 @@ and installing a local build see [docs/build-and-install.md](docs/build-and-inst
 - [After Installation](#after-installation)
 - [Several external units with a camera](#several-external-units-with-a-camera)
 - [WebUI behind a reverse proxy](#webui-behind-a-reverse-proxy)
+- [Wi-Fi power save](#wi-fi-power-save)
 - [Auxiliary unlock commands](#auxiliary-unlock-commands)
 - [Answering Calls from Home Assistant](#answering-calls-from-home-assistant)
 - [Service Commands](#service-commands)
@@ -252,6 +253,19 @@ for example at `https://intercom.example.com` in front of `http://<intercom-ip>:
 
 The video does not go through the proxy: Home Assistant and HomeKit talk to the API on `:8080` and
 to WebRTC on UDP `8555` directly.
+
+## Wi-Fi power save
+
+With Wi-Fi power save on, an intercom on Wi-Fi can be slow to answer, or not answer at all, until
+some traffic wakes it up: an SSH login or the first request to the companion times out, and a ping
+makes it work. It was found on in a Classe 100X.
+
+When the intercom has a Wi-Fi interface, Home Assistant shows a **Wi-Fi power save** switch with the
+interface's current state. Turning it off or on saves the choice in `config.yaml`
+(`system.wifi.power_save`), and the companion applies it when it starts and checks it every
+5 minutes, so the choice survives reboots and reconnections. Until a choice is saved, the companion
+leaves the driver's own setting alone. It talks nl80211 to the kernel directly, the same request
+`iw dev wlan0 set power_save off` sends.
 
 ## Auxiliary unlock commands
 

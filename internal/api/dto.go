@@ -5,6 +5,7 @@ import (
 	"bticino-go-companion/internal/core"
 	"bticino-go-companion/internal/diagnostics"
 	"bticino-go-companion/internal/system"
+	"bticino-go-companion/internal/wifi"
 	"time"
 )
 
@@ -51,6 +52,9 @@ type SystemControlDTO struct {
 	RebootEnabled bool                        `json:"reboot_enabled"`
 	Services      map[string]SystemServiceDTO `json:"services"`
 	Update        *system.UpdateStatus        `json:"update,omitempty"`
+	// WiFi is left out when the intercom has no Wi-Fi interface that supports
+	// power save requests.
+	WiFi *wifi.Status `json:"wifi,omitempty"`
 }
 
 type SystemServiceDTO struct {

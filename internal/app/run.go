@@ -574,6 +574,7 @@ func newRuntime(ctx context.Context, configStore *config.Store, logger *slog.Log
 	server.SetUpdate(updater)
 	diagnosticService := diagnostics.New(control, initialConfig.Companion.Model, server.BroadcastState)
 	server.SetDiagnostics(diagnosticService)
+	startWiFiKeeper(ctx, configStore, server, logger)
 
 	// The answer and hangup routes are exposed only where a call can actually
 	// arrive. Left registered on an outbound-only installation they would offer

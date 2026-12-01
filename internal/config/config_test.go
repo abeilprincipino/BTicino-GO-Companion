@@ -994,3 +994,73 @@ func TestValidateRingAttributionWait(t *testing.T) {
 		}
 	}
 }
+
+func TestWiFiPowerSaveIsOmittedUnsetAndRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(legacyConfigWithoutSIP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if loaded.System.WiFi.PowerSave != WiFiPowerSaveUnset {
+		t.Fatalf("legacy PowerSave = %q, want unset", loaded.System.WiFi.PowerSave)
+	}
+
+	data, err := encode(loaded)
+	if err != nil {
+		t.Fatalf("encode() error = %v", err)
+	}
+
+	var document struct {
+		System map[string]any `yaml:"system"`
+	}
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, present := document.System["wifi"]; present {
+		t.Fatalf("unset wifi was written: %s", data)
+	}
+
+	loaded.System.WiFi.PowerSave = WiFiPowerSaveOff
+
+	data, err = encode(loaded)
+	if err != nil {
+		t.Fatalf("encode() error = %v", err)
+	}
+
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() after save error = %v", err)
+	}
+
+	if reloaded.System.WiFi.PowerSave != WiFiPowerSaveOff {
+		t.Fatalf("reloaded PowerSave = %q, want off", reloaded.System.WiFi.PowerSave)
+	}
+}
+
+func TestValidateWiFiPowerSave(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Default(Metadata{Model: "C100X", MAC: "00:11:22:33:44:55"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for value, valid := range map[string]bool{WiFiPowerSaveUnset: true, WiFiPowerSaveOn: true, WiFiPowerSaveOff: true, "auto": false} {
+		cfg.System.WiFi.PowerSave = value
+		if err := Validate(cfg); (err == nil) != valid {
+			t.Fatalf("Validate(power save %q) error = %v", value, err)
+		}
+	}
+}

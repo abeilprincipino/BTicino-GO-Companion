@@ -7,6 +7,7 @@ import (
 	"bticino-go-companion/internal/media"
 	"bticino-go-companion/internal/signaling"
 	"bticino-go-companion/internal/system"
+	"bticino-go-companion/internal/wifi"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1497,5 +1498,95 @@ func TestServer_GUIRinger(t *testing.T) {
 
 	if len(ringer.shown) != 1 || !ringer.shown[0] {
 		t.Fatalf("shown = %v, want the display's muted", ringer.shown)
+	}
+}
+
+type fakeWiFi struct {
+	status wifi.Status
+	ok     bool
+	err    error
+	sets   []bool
+}
+
+func (f *fakeWiFi) Status() (wifi.Status, bool) { return f.status, f.ok }
+
+func (f *fakeWiFi) Set(enabled bool) error {
+	if f.err != nil {
+		return f.err
+	}
+
+	f.sets = append(f.sets, enabled)
+	f.status.PowerSave = enabled
+	f.status.Choice = wifi.ChoiceOff
+	if enabled {
+		f.status.Choice = wifi.ChoiceOn
+	}
+
+	return nil
+}
+
+func postWithToken(t *testing.T, server *Server, path string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	token, err := server.auth.RotateBearer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, path, nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+
+	return response
+}
+
+func TestServer_WiFiPowerSaveDisable(t *testing.T) {
+	server, _ := newTestServer(t)
+	control := &fakeWiFi{status: wifi.Status{Interface: "wlan0", PowerSave: true}, ok: true}
+	server.SetWiFi(control)
+
+	response := postWithToken(t, server, "/api/v3/system/wifi/power_save/disable")
+
+	var body struct {
+		State StateDTO `json:"state"`
+	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+		t.Fatalf("response = %d: %s", response.Code, response.Body.String())
+	}
+
+	if len(control.sets) != 1 || control.sets[0] {
+		t.Fatalf("sets = %v, want [false]", control.sets)
+	}
+
+	got := body.State.SystemControl.WiFi
+	if got == nil || got.PowerSave || got.Choice != wifi.ChoiceOff || got.Interface != "wlan0" {
+		t.Fatalf("state wifi = %+v", got)
+	}
+}
+
+func TestServer_WiFiPowerSaveWithoutInterface(t *testing.T) {
+	server, _ := newTestServer(t)
+	control := &fakeWiFi{}
+	server.SetWiFi(control)
+
+	response := postWithToken(t, server, "/api/v3/system/wifi/power_save/enable")
+	if response.Code != http.StatusServiceUnavailable || len(control.sets) != 0 {
+		t.Fatalf("response = %d, sets = %v", response.Code, control.sets)
+	}
+
+	if dto := server.currentPayload(); dto.SystemControl.WiFi != nil {
+		t.Fatalf("state carries wifi without an interface: %+v", dto.SystemControl.WiFi)
+	}
+}
+
+func TestServer_WiFiPowerSaveFailure(t *testing.T) {
+	server, _ := newTestServer(t)
+	server.SetWiFi(&fakeWiFi{status: wifi.Status{Interface: "wlan0"}, ok: true, err: errors.New("netlink errno 16")})
+
+	response := postWithToken(t, server, "/api/v3/system/wifi/power_save/enable")
+	if response.Code != http.StatusBadRequest || strings.Contains(response.Body.String(), "errno") {
+		t.Fatalf("response = %d: %s", response.Code, response.Body.String())
 	}
 }
