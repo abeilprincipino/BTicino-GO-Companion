@@ -70,6 +70,8 @@ type Server struct {
 	mu       sync.Mutex
 	sessions map[string]session
 	logins   *loginLimiter
+	// loginMu runs one credential check at a time; see checkLogin.
+	loginMu sync.Mutex
 
 	restartMu      sync.Mutex
 	restartPending bool
@@ -419,6 +421,39 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
+// checkLogin compares the credentials and records the outcome for address,
+// one request at a time. The lockout is checked again under that lock: without
+// it, parallel requests would all pass handleLogin's early check before their
+// failures were counted, and their bcrypt comparisons would pile up on the
+// intercom's CPU. It returns the remaining lockout instead when there is one.
+func (s *Server) checkLogin(address string, cfg config.Config, request loginRequest, bootstrap bool) (bool, time.Duration) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+
+	if wait := s.logins.retryAfter(address); wait > 0 {
+		return false, wait
+	}
+
+	valid := request.Username == auth.DefaultOwnerUsername
+	if bootstrap {
+		valid = valid && request.Password == auth.DefaultOwnerPassword
+	} else {
+		valid = request.Username == cfg.WebUI.AdminUsername && bcrypt.CompareHashAndPassword([]byte(cfg.WebUI.AdminPasswordHash), []byte(request.Password)) == nil
+	}
+
+	if !valid {
+		if lockout := s.logins.fail(address); lockout > 0 {
+			s.logger.Warn("webui login locked out after repeated failures", "client_ip", address, "lockout", lockout)
+		}
+
+		return false, 0
+	}
+
+	s.logins.succeed(address)
+
+	return true, 0
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.sameOrigin(w, r) {
 		return
@@ -446,24 +481,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	bootstrap := strings.TrimSpace(cfg.WebUI.AdminPasswordHash) == ""
 
-	valid := request.Username == auth.DefaultOwnerUsername
-	if bootstrap {
-		valid = valid && request.Password == auth.DefaultOwnerPassword
-	} else {
-		valid = request.Username == cfg.WebUI.AdminUsername && bcrypt.CompareHashAndPassword([]byte(cfg.WebUI.AdminPasswordHash), []byte(request.Password)) == nil
-	}
-
-	if !valid {
-		if lockout := s.logins.fail(address); lockout > 0 {
-			s.logger.Warn("webui login locked out after repeated failures", "client_ip", address, "lockout", lockout)
-		}
-
-		writeError(w, http.StatusUnauthorized, "invalid username or password")
-
+	valid, wait := s.checkLogin(address, cfg, request, bootstrap)
+	if wait > 0 {
+		writeLoginLockout(w, wait)
 		return
 	}
 
-	s.logins.succeed(address)
+	if !valid {
+		writeError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
 
 	token, err := config.RandomHex(32)
 	if err != nil {

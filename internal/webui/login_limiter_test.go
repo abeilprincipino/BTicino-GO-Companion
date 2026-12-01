@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,6 +69,49 @@ func TestLoginLocksOutAnAddressAfterRepeatedFailures(t *testing.T) {
 
 	if response := loginFrom(t, server, "192.168.1.50", "wrong"); response.Code != http.StatusUnauthorized {
 		t.Fatalf("after success status = %d, want 401", response.Code)
+	}
+}
+
+func TestLoginCountsParallelFailuresBeforeTheLockout(t *testing.T) {
+	t.Parallel()
+
+	server, _ := testServer(t, nil)
+
+	const attempts = 4 * maxLoginFailures
+
+	data, err := json.Marshal(loginRequest{Username: auth.DefaultOwnerUsername, Password: "wrong"})
+	if err != nil {
+		t.Fatalf("marshal login: %v", err)
+	}
+
+	codes := make(chan int, attempts)
+
+	var wg sync.WaitGroup
+
+	// No t.Fatal inside the goroutines: each one only reports its status.
+	for range attempts {
+		wg.Go(func() {
+			request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/webui/api/login", bytes.NewReader(data))
+			request.Header.Set("Content-Type", "application/json")
+			request.RemoteAddr = "192.168.1.60:40000"
+
+			response := httptest.NewRecorder()
+			server.Handler().ServeHTTP(response, request)
+			codes <- response.Code
+		})
+	}
+
+	wg.Wait()
+	close(codes)
+
+	counted := map[int]int{}
+	for code := range codes {
+		counted[code]++
+	}
+
+	// Parallel guesses get no more tries than sequential ones.
+	if counted[http.StatusUnauthorized] != maxLoginFailures || counted[http.StatusTooManyRequests] != attempts-maxLoginFailures {
+		t.Fatalf("statuses = %v, want %d x 401 and the rest 429", counted, maxLoginFailures)
 	}
 }
 
