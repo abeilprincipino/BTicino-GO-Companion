@@ -7,6 +7,7 @@ import (
 	"bticino-go-companion/internal/media"
 	"bticino-go-companion/internal/signaling"
 	"bticino-go-companion/internal/system"
+	"bticino-go-companion/internal/wifi"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -983,6 +985,33 @@ func TestServer_SlowClientWriteFailureDisconnects(t *testing.T) {
 	}
 }
 
+// While the publisher holds the state back, a broadcast from elsewhere (a ring
+// clip saved, a doorbell picture) sends nothing: it would show the clients
+// the ring the hold hides as ended.
+func TestServer_BroadcastStateWaitsForTheStateHold(t *testing.T) {
+	t.Parallel()
+
+	server, _ := newTestServer(t)
+
+	var held atomic.Bool
+
+	held.Store(true)
+	server.SetStateHold(held.Load)
+	server.clients.add(&client{conn: failingConn{}})
+	server.BroadcastState()
+
+	if len(server.clients.all()) != 1 {
+		t.Fatal("the state was written while held")
+	}
+
+	held.Store(false)
+	server.BroadcastState()
+
+	if len(server.clients.all()) != 0 {
+		t.Fatal("the state was not written once the hold ended")
+	}
+}
+
 func TestServer_CloseWebSocketsClosesStateAndWebRTCConnections(t *testing.T) {
 	t.Parallel()
 
@@ -1167,6 +1196,34 @@ func newSetupRequiredTestServer(t *testing.T) (*Server, *config.Store) {
 }
 
 type failingConn struct{}
+
+// An unlock refused while the intercom restarts answers 503 with the reason,
+// which Home Assistant shows to the user.
+func TestServer_UnlockWhileTheIntercomIsUnavailable(t *testing.T) {
+	t.Parallel()
+
+	server, store := newTestServer(t)
+	server.SetEntrypoints(failingUnlock{err: core.ErrIntercomUnavailable})
+
+	token, err := auth.NewStore(store).RotateBearer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v3/entrypoints/main/unlock", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "intercom_unavailable") {
+		t.Fatalf("unlock response = %d: %s", response.Code, response.Body.String())
+	}
+}
+
+type failingUnlock struct{ err error }
+
+func (f failingUnlock) Unlock(context.Context, core.EntrypointID) error { return f.err }
 
 type unlockRecorder struct {
 	entrypoint core.EntrypointID
@@ -1392,5 +1449,144 @@ func TestServer_StateCarriesRingClipTime(t *testing.T) {
 
 	if got := body.State.Entrypoints[0]["ring_clip_recorded_at"]; got != "2026-10-26T09:30:00.123Z" {
 		t.Fatalf("ring_clip_recorded_at = %#v, want 2026-10-26T09:30:00.123Z", got)
+	}
+}
+
+type fakeGUIRinger struct {
+	shown []bool
+	muted bool
+}
+
+func (f *fakeGUIRinger) Next(_ context.Context, shown bool) bool {
+	f.shown = append(f.shown, shown)
+	return f.muted
+}
+
+func TestServer_GUIRinger(t *testing.T) {
+	t.Parallel()
+
+	get := func(server *Server, remoteAddr, query string) *httptest.ResponseRecorder {
+		request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/v3/gui/ringer"+query, nil)
+		request.RemoteAddr = remoteAddr
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, request)
+
+		return response
+	}
+
+	server, _ := newTestServer(t)
+
+	if response := get(server, "127.0.0.1:5555", "?muted=1"); response.Code != http.StatusNotFound {
+		t.Fatalf("without a hook = %d, want 404", response.Code)
+	}
+
+	ringer := &fakeGUIRinger{muted: false}
+	server.SetGUIRinger(ringer)
+
+	if response := get(server, "192.0.2.1:1234", "?muted=1"); response.Code != http.StatusNotFound {
+		t.Fatalf("from the network = %d, want 404", response.Code)
+	}
+
+	if response := get(server, "127.0.0.1:5555", "?muted=yes"); response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid muted = %d, want 400", response.Code)
+	}
+
+	response := get(server, "127.0.0.1:5555", "?muted=1")
+	if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != `{"muted":false}` {
+		t.Fatalf("display request = %d %s, want 200 {\"muted\":false}", response.Code, response.Body.String())
+	}
+
+	if len(ringer.shown) != 1 || !ringer.shown[0] {
+		t.Fatalf("shown = %v, want the display's muted", ringer.shown)
+	}
+}
+
+type fakeWiFi struct {
+	status wifi.Status
+	ok     bool
+	err    error
+	sets   []bool
+}
+
+func (f *fakeWiFi) Status() (wifi.Status, bool) { return f.status, f.ok }
+
+func (f *fakeWiFi) Set(enabled bool) error {
+	if f.err != nil {
+		return f.err
+	}
+
+	f.sets = append(f.sets, enabled)
+	f.status.PowerSave = enabled
+	f.status.Choice = wifi.ChoiceOff
+	if enabled {
+		f.status.Choice = wifi.ChoiceOn
+	}
+
+	return nil
+}
+
+func postWithToken(t *testing.T, server *Server, path string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	token, err := server.auth.RotateBearer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, path, nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+
+	return response
+}
+
+func TestServer_WiFiPowerSaveDisable(t *testing.T) {
+	server, _ := newTestServer(t)
+	control := &fakeWiFi{status: wifi.Status{Interface: "wlan0", PowerSave: true}, ok: true}
+	server.SetWiFi(control)
+
+	response := postWithToken(t, server, "/api/v3/system/wifi/power_save/disable")
+
+	var body struct {
+		State StateDTO `json:"state"`
+	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+		t.Fatalf("response = %d: %s", response.Code, response.Body.String())
+	}
+
+	if len(control.sets) != 1 || control.sets[0] {
+		t.Fatalf("sets = %v, want [false]", control.sets)
+	}
+
+	got := body.State.SystemControl.WiFi
+	if got == nil || got.PowerSave || got.Choice != wifi.ChoiceOff || got.Interface != "wlan0" {
+		t.Fatalf("state wifi = %+v", got)
+	}
+}
+
+func TestServer_WiFiPowerSaveWithoutInterface(t *testing.T) {
+	server, _ := newTestServer(t)
+	control := &fakeWiFi{}
+	server.SetWiFi(control)
+
+	response := postWithToken(t, server, "/api/v3/system/wifi/power_save/enable")
+	if response.Code != http.StatusServiceUnavailable || len(control.sets) != 0 {
+		t.Fatalf("response = %d, sets = %v", response.Code, control.sets)
+	}
+
+	if dto := server.currentPayload(); dto.SystemControl.WiFi != nil {
+		t.Fatalf("state carries wifi without an interface: %+v", dto.SystemControl.WiFi)
+	}
+}
+
+func TestServer_WiFiPowerSaveFailure(t *testing.T) {
+	server, _ := newTestServer(t)
+	server.SetWiFi(&fakeWiFi{status: wifi.Status{Interface: "wlan0"}, ok: true, err: errors.New("netlink errno 16")})
+
+	response := postWithToken(t, server, "/api/v3/system/wifi/power_save/enable")
+	if response.Code != http.StatusBadRequest || strings.Contains(response.Body.String(), "errno") {
+		t.Fatalf("response = %d: %s", response.Code, response.Body.String())
 	}
 }

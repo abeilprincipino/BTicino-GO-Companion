@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -248,11 +249,12 @@ func TestStoreUpdateKeepsStreamAndRingExclusive(t *testing.T) {
 		t.Fatalf("one doorbell entrypoint rejected: %v", err)
 	}
 
+	// One doorbell per external unit with a camera.
 	second := lights
-	second.Capabilities = Capabilities{Stream: true, Ring: true}
+	second.Capabilities = Capabilities{Stream: true, Unlock: true, Ring: true}
 
-	if err := set(doorbell, second); !errors.Is(err, ErrExclusiveCapability) {
-		t.Fatalf("second doorbell: error = %v, want %v", err, ErrExclusiveCapability)
+	if err := set(doorbell, second); err != nil {
+		t.Fatalf("second doorbell rejected: %v", err)
 	}
 
 	for _, capabilities := range []Capabilities{{Stream: true}, {Ring: true}} {
@@ -929,5 +931,136 @@ func TestValidateUnlockSettings(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRingAttributionSettingsLegacyAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(legacyConfigWithoutSIP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("load legacy config: %v", err)
+	}
+
+	before := store.Snapshot()
+	if before.System.RingAttribution != (RingAttribution{}) || before.System.RingAttribution.MaxWait() != time.Second {
+		t.Fatalf("legacy ring attribution = %+v, max wait %v, want off with a 1 s cap", before.System.RingAttribution, before.System.RingAttribution.MaxWait())
+	}
+
+	encoded, err := encode(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if bytes.Contains(encoded, []byte("ring_attribution:")) {
+		t.Fatal("saving default settings wrote ring_attribution, which older builds cannot read")
+	}
+
+	want := RingAttribution{Enabled: true, MaxWaitMS: 800}
+	if err := store.Update(func(cfg *Config) error {
+		cfg.System.RingAttribution = want
+		return nil
+	}); err != nil {
+		t.Fatalf("save ring attribution: %v", err)
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("reload ring attribution: %v", err)
+	}
+
+	if loaded.System.RingAttribution != want || loaded.System.RingAttribution.MaxWait() != 800*time.Millisecond {
+		t.Fatalf("round-trip ring attribution = %+v, want %+v", loaded.System.RingAttribution, want)
+	}
+}
+
+func TestValidateRingAttributionWait(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Default(Metadata{Model: "C100X", MAC: "00:11:22:33:44:55"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for wait, valid := range map[int]bool{0: true, 100: true, 1000: true, 5000: true, 99: false, 5001: false, -1: false} {
+		cfg.System.RingAttribution.MaxWaitMS = wait
+		if err := Validate(cfg); (err == nil) != valid {
+			t.Fatalf("Validate(max wait %d ms) error = %v, want valid %v", wait, err, valid)
+		}
+	}
+}
+
+func TestWiFiPowerSaveIsOmittedUnsetAndRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(legacyConfigWithoutSIP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if loaded.System.WiFi.PowerSave != WiFiPowerSaveUnset {
+		t.Fatalf("legacy PowerSave = %q, want unset", loaded.System.WiFi.PowerSave)
+	}
+
+	data, err := encode(loaded)
+	if err != nil {
+		t.Fatalf("encode() error = %v", err)
+	}
+
+	var document struct {
+		System map[string]any `yaml:"system"`
+	}
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, present := document.System["wifi"]; present {
+		t.Fatalf("unset wifi was written: %s", data)
+	}
+
+	loaded.System.WiFi.PowerSave = WiFiPowerSaveOff
+
+	data, err = encode(loaded)
+	if err != nil {
+		t.Fatalf("encode() error = %v", err)
+	}
+
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() after save error = %v", err)
+	}
+
+	if reloaded.System.WiFi.PowerSave != WiFiPowerSaveOff {
+		t.Fatalf("reloaded PowerSave = %q, want off", reloaded.System.WiFi.PowerSave)
+	}
+}
+
+func TestValidateWiFiPowerSave(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Default(Metadata{Model: "C100X", MAC: "00:11:22:33:44:55"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for value, valid := range map[string]bool{WiFiPowerSaveUnset: true, WiFiPowerSaveOn: true, WiFiPowerSaveOff: true, "auto": false} {
+		cfg.System.WiFi.PowerSave = value
+		if err := Validate(cfg); (err == nil) != valid {
+			t.Fatalf("Validate(power save %q) error = %v", value, err)
+		}
 	}
 }

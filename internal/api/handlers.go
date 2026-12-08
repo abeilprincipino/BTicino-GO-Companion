@@ -159,6 +159,10 @@ func writeCommandError(w http.ResponseWriter, err error) {
 	code := "command_failed"
 
 	switch {
+	case errors.Is(err, core.ErrIntercomUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "intercom_unavailable", core.ErrIntercomUnavailable.Error())
+
+		return
 	case errors.Is(err, system.ErrRuntimeUnavailable), errors.Is(err, system.ErrUpdateUnavailable), errors.Is(err, system.ErrServiceNotAllowed), errors.Is(err, media.ErrSnapshotUnavailable):
 		status = http.StatusServiceUnavailable
 		code = "unavailable"
@@ -336,4 +340,34 @@ func (s *Server) ringClip(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "video/mp4")
 	http.ServeContent(w, r, "ring.mp4", recordedAt, file)
+}
+
+func (s *Server) enableWiFiPowerSave(w http.ResponseWriter, r *http.Request) {
+	s.setWiFiPowerSave(w, r, true)
+}
+
+func (s *Server) disableWiFiPowerSave(w http.ResponseWriter, r *http.Request) {
+	s.setWiFiPowerSave(w, r, false)
+}
+
+func (s *Server) setWiFiPowerSave(w http.ResponseWriter, _ *http.Request, enabled bool) {
+	if s.wifi == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "wifi control is unavailable")
+		return
+	}
+
+	if _, ok := s.wifi.Status(); !ok {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "the intercom has no wifi interface that supports power save")
+		return
+	}
+
+	if err := s.wifi.Set(enabled); err != nil {
+		s.logger.Warn("wifi power save change failed", "power_save", enabled, "error", err)
+		writeCommandError(w, err)
+
+		return
+	}
+
+	s.BroadcastState()
+	writeOK(w, http.StatusOK, map[string]any{"state": s.currentPayload()})
 }

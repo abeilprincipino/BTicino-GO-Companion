@@ -7,6 +7,7 @@ import (
 	"bticino-go-companion/internal/homekit"
 	"bticino-go-companion/internal/httputil"
 	"bticino-go-companion/internal/logging"
+	"bticino-go-companion/internal/ringattribution"
 	"bticino-go-companion/internal/system"
 	"context"
 	"crypto/subtle"
@@ -55,6 +56,13 @@ type HomeKitProvider interface {
 	Reset(dataDir string) error
 }
 
+// RingAttributionProvider is what the companion learned about which doorbell
+// rang; see ringattribution.Learner.
+type RingAttributionProvider interface {
+	Learned() []ringattribution.Learned
+	Reset() error
+}
+
 type Server struct {
 	config      *config.Store
 	auth        *auth.Store
@@ -66,9 +74,13 @@ type Server struct {
 	diagnostics DiagnosticsProvider
 	update      UpdateProvider
 	homeKit     HomeKitProvider
+	ringLearner RingAttributionProvider
 
 	mu       sync.Mutex
 	sessions map[string]session
+	logins   *loginLimiter
+	// loginMu runs one credential check at a time; see checkLogin.
+	loginMu sync.Mutex
 
 	restartMu      sync.Mutex
 	restartPending bool
@@ -91,6 +103,17 @@ type editableSystem struct {
 	UpdateEnabled bool                      `json:"update_enabled"`
 	UpdateExposed bool                      `json:"update_exposed"`
 	Services      map[string]config.Service `json:"services"`
+	// RingAttribution is left as it is when a request leaves it out, as an
+	// older page does.
+	RingAttribution *editableRingAttribution `json:"ring_attribution,omitempty"`
+}
+
+type editableRingAttribution struct {
+	Enabled bool `json:"enabled"`
+	// MaxWaitMS is the cap in effect when read; 0 asks for the default.
+	MaxWaitMS int `json:"max_wait_ms"`
+	// Learned is read-only.
+	Learned []ringattribution.Learned `json:"learned,omitempty"`
 }
 
 type editableHomeKit struct {
@@ -123,13 +146,16 @@ func New(store *config.Store, authStore *auth.Store, logger *slog.Logger, restar
 		logger = slog.Default()
 	}
 
-	return &Server{config: store, auth: authStore, logger: logger.With("component", "webui"), restart: restart, reboot: reboot, setLogLevel: setLogLevel, sessions: make(map[string]session), bootTime: time.Now()}
+	return &Server{config: store, auth: authStore, logger: logger.With("component", "webui"), restart: restart, reboot: reboot, setLogLevel: setLogLevel, sessions: make(map[string]session), logins: newLoginLimiter(), bootTime: time.Now()}
 }
 
 func (s *Server) SetFrames(provider FrameProvider)            { s.frames = provider }
 func (s *Server) SetDiagnostics(provider DiagnosticsProvider) { s.diagnostics = provider }
 func (s *Server) SetUpdate(provider UpdateProvider)           { s.update = provider }
 func (s *Server) SetHomeKit(provider HomeKitProvider)         { s.homeKit = provider }
+func (s *Server) SetRingAttribution(provider RingAttributionProvider) {
+	s.ringLearner = provider
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -150,6 +176,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /webui/api/config/homekit/reset", s.requireReady(s.handleHomeKitReset))
 	mux.HandleFunc("GET /webui/api/management/system", s.requireReady(s.handleSystemConfig))
 	mux.HandleFunc("PUT /webui/api/management/system", s.requireReady(s.handleSystemConfig))
+	mux.HandleFunc("POST /webui/api/management/system/ring-attribution/reset", s.requireReady(s.handleRingAttributionReset))
 	mux.HandleFunc("GET /webui/api/management/diagnostics", s.requireReady(s.handleStatus))
 	mux.HandleFunc("GET /webui/api/management/update", s.requireReady(s.handleUpdateStatus))
 	mux.HandleFunc("POST /webui/api/management/update/check", s.requireReady(s.handleUpdateCheck))
@@ -418,8 +445,50 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
+// checkLogin compares the credentials and records the outcome for address,
+// one request at a time. The lockout is checked again under that lock: without
+// it, parallel requests would all pass handleLogin's early check before their
+// failures were counted, and their bcrypt comparisons would pile up on the
+// intercom's CPU. It returns the remaining lockout instead when there is one.
+func (s *Server) checkLogin(address string, cfg config.Config, request loginRequest, bootstrap bool) (bool, time.Duration) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+
+	if wait := s.logins.retryAfter(address); wait > 0 {
+		return false, wait
+	}
+
+	valid := request.Username == auth.DefaultOwnerUsername
+	if bootstrap {
+		valid = valid && request.Password == auth.DefaultOwnerPassword
+	} else {
+		valid = request.Username == cfg.WebUI.AdminUsername && bcrypt.CompareHashAndPassword([]byte(cfg.WebUI.AdminPasswordHash), []byte(request.Password)) == nil
+	}
+
+	if !valid {
+		if lockout := s.logins.fail(address); lockout > 0 {
+			s.logger.Warn("webui login locked out after repeated failures", "client_ip", address, "lockout", lockout)
+		}
+
+		return false, 0
+	}
+
+	s.logins.succeed(address)
+
+	return true, 0
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.sameOrigin(w, r) {
+		return
+	}
+
+	address := loginAddress(r)
+
+	// Checked before the password, so a locked-out address does not cost a
+	// bcrypt comparison either.
+	if wait := s.logins.retryAfter(address); wait > 0 {
+		writeLoginLockout(w, wait)
 		return
 	}
 
@@ -436,11 +505,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	bootstrap := strings.TrimSpace(cfg.WebUI.AdminPasswordHash) == ""
 
-	valid := request.Username == auth.DefaultOwnerUsername
-	if bootstrap {
-		valid = valid && request.Password == auth.DefaultOwnerPassword
-	} else {
-		valid = request.Username == cfg.WebUI.AdminUsername && bcrypt.CompareHashAndPassword([]byte(cfg.WebUI.AdminPasswordHash), []byte(request.Password)) == nil
+	valid, wait := s.checkLogin(address, cfg, request, bootstrap)
+	if wait > 0 {
+		writeLoginLockout(w, wait)
+		return
 	}
 
 	if !valid {
@@ -816,7 +884,18 @@ func (s *Server) handleSystemConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		writeJSON(w, http.StatusOK, editableSystem{RebootEnabled: cfg.System.RebootEnabled, UpdateEnabled: cfg.System.UpdateEnabled, UpdateExposed: cfg.System.UpdateExposed, Services: cfg.System.Services})
+		ringAttribution := &editableRingAttribution{
+			Enabled:   cfg.System.RingAttribution.Enabled,
+			MaxWaitMS: int(cfg.System.RingAttribution.MaxWait().Milliseconds()),
+		}
+		if s.ringLearner != nil {
+			ringAttribution.Learned = s.ringLearner.Learned()
+		}
+
+		writeJSON(w, http.StatusOK, editableSystem{
+			RebootEnabled: cfg.System.RebootEnabled, UpdateEnabled: cfg.System.UpdateEnabled, UpdateExposed: cfg.System.UpdateExposed,
+			Services: cfg.System.Services, RingAttribution: ringAttribution,
+		})
 
 		return
 	}
@@ -836,6 +915,16 @@ func (s *Server) handleSystemConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.System.UpdateExposed = next.UpdateExposed
 		cfg.System.Services = next.Services
 
+		if next.RingAttribution != nil {
+			maxWait := next.RingAttribution.MaxWaitMS
+			// The default is kept as 0, so config.yaml leaves it out.
+			if maxWait == config.DefaultRingAttributionMaxWaitMS {
+				maxWait = 0
+			}
+
+			cfg.System.RingAttribution = config.RingAttribution{Enabled: next.RingAttribution.Enabled, MaxWaitMS: maxWait}
+		}
+
 		return nil
 	}); err != nil {
 		writeError(w, http.StatusBadRequest, "configuration is invalid")
@@ -843,6 +932,38 @@ func (s *Server) handleSystemConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restart_required": true})
+}
+
+// handleRingAttributionReset forgets what was learned about which doorbell
+// rang. It takes effect at once.
+func (s *Server) handleRingAttributionReset(w http.ResponseWriter, r *http.Request) {
+	if !s.sameOrigin(w, r) {
+		return
+	}
+
+	var request confirmationRequest
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+
+	if !request.Confirm {
+		writeError(w, http.StatusBadRequest, "confirmation required")
+		return
+	}
+
+	if s.ringLearner == nil {
+		writeError(w, http.StatusServiceUnavailable, "ring attribution learning is unavailable")
+		return
+	}
+
+	if err := s.ringLearner.Reset(); err != nil {
+		s.logger.Error("reset ring attribution learning", "error", err)
+		writeError(w, http.StatusInternalServerError, "reset failed")
+
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
@@ -1021,6 +1142,10 @@ func (s *Server) removeOldestSession() {
 	delete(s.sessions, oldestToken)
 }
 
+// sameOrigin rejects a cross-site request: the browser's Origin must name the
+// host the request was sent to. Both schemes are accepted, so the WebUI also
+// works behind a reverse proxy that terminates HTTPS and keeps the Host header
+// (the default of Traefik, Caddy and nginx's proxy_set_header Host $host).
 func (s *Server) sameOrigin(w http.ResponseWriter, r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -1028,7 +1153,7 @@ func (s *Server) sameOrigin(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	parsed, err := url.Parse(origin)
-	if err == nil && parsed.Scheme == "http" && parsed.Host == r.Host {
+	if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host == r.Host {
 		return true
 	}
 
@@ -1062,8 +1187,9 @@ func writeError(w http.ResponseWriter, status int, message string) {
 }
 
 func setSessionCookie(w http.ResponseWriter, token string) {
-	// The WebUI is intentionally LAN-only HTTP, so Secure cookies would be
-	// discarded by browsers and make every post-login request unauthenticated.
+	// The WebUI is served over plain HTTP on the LAN, where browsers discard
+	// Secure cookies and every post-login request would be unauthenticated.
+	// Behind a reverse proxy the companion still sees HTTP, so it cannot tell.
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", MaxAge: int(sessionIdle.Seconds()), HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 

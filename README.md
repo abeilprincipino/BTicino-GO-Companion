@@ -18,6 +18,9 @@ and installing a local build see [docs/build-and-install.md](docs/build-and-inst
 - [Installing a Local Build](#installing-a-local-build)
 - [Installer Options](#installer-options)
 - [After Installation](#after-installation)
+- [Several external units with a camera](#several-external-units-with-a-camera)
+- [WebUI behind a reverse proxy](#webui-behind-a-reverse-proxy)
+- [Wi-Fi power save](#wi-fi-power-save)
 - [Auxiliary unlock commands](#auxiliary-unlock-commands)
 - [Answering Calls from Home Assistant](#answering-calls-from-home-assistant)
 - [Service Commands](#service-commands)
@@ -185,6 +188,84 @@ Then:
   enabled).
 - In Home Assistant, the companion is discovered over mDNS by
   [BTicino GO Integration](https://github.com/abeilprincipino/BTicino-GO-Integration).
+
+## Several external units with a camera
+
+An installation with more than one external unit can have one doorbell entrypoint (ring + stream)
+per unit, each with the unit's address as `devaddr`:
+
+```yaml
+companion:
+  entrypoints:
+    - id: portal0
+      label: Portal 0
+      devaddr: "21"
+      capabilities:
+        stream: true
+        unlock: true
+        ring: true
+    - id: portal6
+      label: Portal 6
+      devaddr: "213"
+      capabilities:
+        stream: true
+        unlock: true
+        ring: true
+```
+
+- Each one gets its own camera in Home Assistant and HomeKit and its own RTSP path
+  (`doorbell-<id>`).
+- The intercom streams one unit at a time: while one camera is on, opening another is refused
+  until the first one stops.
+- A ring goes to the doorbell at the address its ring frame carries, or to the first doorbell in
+  the list when that address matches none. A Classe 100X can send every ring frame with the
+  address of one unit, whichever unit rang, and name the unit that rang in a later frame
+  (`*8*9#1#4*<unit>##`, 0.3 to 2.5 s after the ring). The companion then moves the ring to that
+  unit's doorbell, with its call, doorbell picture and ring clip. Home Assistant may show the ring
+  on the first doorbell for that short time, and HomeKit rings both doorbells.
+- To report such a ring only once, already on the right doorbell, turn on **Enable doorbell
+  attribution learning** in the Web UI (Management > System). The companion then learns, for each
+  address a ring frame carries, how late the intercom named another unit, and holds the report of
+  a ring with that address for the slowest of the last 20 corrections plus 100 ms, up to the cap
+  you set (1000 ms by default). It stops holding as soon as the intercom names the unit. Only Home
+  Assistant, HomeKit and the Web UI wait: the call, the doorbell picture and the ring clip start at
+  once. An address that never misled is never held, so the first ring that misleads is still
+  corrected after it was reported. What was learned is kept in
+  `/home/bticino/cfg/extra/companion/ring_attribution.json` across restarts; **Reset** forgets it.
+- On a Classe 100X the on-demand view needs the unit in the intercom's own module list
+  (`/home/bticino/cfg/extra/.bt_eliot/mymodules`) at that address; the official app can view
+  exactly the units listed there.
+
+## WebUI behind a reverse proxy
+
+The WebUI can be served through a reverse proxy that terminates HTTPS (Traefik, Caddy, nginx…),
+for example at `https://intercom.example.com` in front of `http://<intercom-ip>:80`.
+
+- The proxy must keep the original `Host` header: Traefik and Caddy do by default, nginx needs
+  `proxy_set_header Host $host;`. The WebUI accepts a request only when the browser's `Origin`
+  names that same host, over `http` or `https`.
+- Keep it on your LAN or VPN. The WebUI is an administration page: it can issue the recovery code
+  that gives access to the doors. Put an IP allow list or an authentication middleware in front of
+  it if the proxy can be reached from anywhere else.
+- After 5 failed logins from one address, logins from that address wait 1 minute, doubling on each
+  further lockout up to 15 minutes. Behind a proxy every client shares the proxy's address and so
+  one budget; direct access on the LAN keeps its own.
+
+The video does not go through the proxy: Home Assistant and HomeKit talk to the API on `:8080` and
+to WebRTC on UDP `8555` directly.
+
+## Wi-Fi power save
+
+With Wi-Fi power save on, an intercom on Wi-Fi can be slow to answer, or not answer at all, until
+some traffic wakes it up: an SSH login or the first request to the companion times out, and a ping
+makes it work. It was found on in a Classe 100X.
+
+When the intercom has a Wi-Fi interface, Home Assistant shows a **Wi-Fi power save** switch with the
+interface's current state. Turning it off or on saves the choice in `config.yaml`
+(`system.wifi.power_save`), and the companion applies it when it starts and checks it every
+5 minutes, so the choice survives reboots and reconnections. Until a choice is saved, the companion
+leaves the driver's own setting alone. It talks nl80211 to the kernel directly, the same request
+`iw dev wlan0 set power_save off` sends.
 
 ## Auxiliary unlock commands
 
