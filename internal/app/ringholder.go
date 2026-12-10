@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"bticino-go-companion/internal/config"
@@ -31,6 +32,10 @@ type ringClip interface {
 	VideoRTP(*rtp.Packet)
 	// Retarget makes the clip another entrypoint's.
 	Retarget(entrypointID string)
+	// Pause and Resume carry the clip through a street panel's repeated
+	// call: see media.RingClip.Resume.
+	Pause()
+	Resume() bool
 	Close()
 }
 
@@ -46,6 +51,8 @@ type ringHolder struct {
 	startClip   func(entrypointID string) ringClip
 	entrypoints func() []config.Entrypoint
 	logger      *slog.Logger
+	// repeatWindow is how long a parked clip waits for the repeated call.
+	repeatWindow time.Duration
 
 	mu sync.Mutex
 	// generation changes on every ring and every end of one, so an acquire
@@ -62,12 +69,27 @@ type ringHolder struct {
 	// after the ring, since a picture may still be on its way, until the next
 	// ring.
 	opened, ring, streamAt, clipAt core.EntrypointID
+	// parked is the clip of a ring the street panel ended itself, paused
+	// while it may call again for the same visitor (see repeatRingGuard);
+	// parkedAt says which entrypoint, and parkTimer closes the clip when the
+	// panel does not call again. resume is set by the guard when the next
+	// call is that repeated call, so the clip goes on with it.
+	parked    ringClip
+	parkedAt  core.EntrypointID
+	parkTimer *time.Timer
+	resume    bool
+	// clipStreamOver, set when the holder leaves the stream of clip, keeps
+	// that stream's end from closing a clip that goes on.
+	clipStreamOver *atomic.Bool
 	// moveMu runs the relabelling of the stream one move at a time.
 	moveMu sync.Mutex
 }
 
 func newRingHolder(coordinator ringHolderCoordinator, startClip func(entrypointID string) ringClip, entrypoints func() []config.Entrypoint, logger *slog.Logger) *ringHolder {
-	return &ringHolder{coordinator: coordinator, startClip: startClip, entrypoints: entrypoints, logger: logger.With("component", "ring_holder")}
+	return &ringHolder{
+		coordinator: coordinator, startClip: startClip, entrypoints: entrypoints,
+		logger: logger.With("component", "ring_holder"), repeatWindow: repeatRingWindow,
+	}
 }
 
 // route follows the call events and passes every event on to next. The answer
@@ -80,7 +102,9 @@ func (h *ringHolder) route(next func(core.Event)) func(core.Event) {
 			h.hold(event.EntrypointID)
 		case core.RingRetargeted:
 			h.retarget(event.From, event.To)
-		case core.CallAnswered, core.IncomingCallEnded, core.CallDeclined, core.CallHungUp:
+		case core.IncomingCallEnded:
+			h.end()
+		case core.CallAnswered, core.CallDeclined, core.CallHungUp:
 			h.release()
 		}
 
@@ -94,6 +118,7 @@ func (h *ringHolder) hold(entrypointID core.EntrypointID) {
 	generation := h.generation
 	previous, previousClip := h.lease, h.clip
 	h.lease, h.clip = nil, nil
+	parked, parkedAt, resume := h.unpark()
 	h.opened, h.ring, h.streamAt, h.clipAt = entrypointID, entrypointID, entrypointID, entrypointID
 	h.mu.Unlock()
 
@@ -105,24 +130,56 @@ func (h *ringHolder) hold(entrypointID core.EntrypointID) {
 		h.coordinator.Leave(previous)
 	}
 
+	// The repeated call of a street panel is the same visitor: its video goes
+	// on in the first call's clip.
+	var clip ringClip
+
+	if parked != nil {
+		if resume && parkedAt == entrypointID && parked.Resume() {
+			clip = parked
+			h.logger.Info("ring clip goes on with the repeated call", "entrypoint_id", entrypointID)
+		} else {
+			parked.Close()
+		}
+	}
+
 	entrypoint, ok := h.entrypoint(entrypointID)
 	if !ok {
+		if clip != nil {
+			clip.Close()
+		}
+
 		h.logger.Debug("ring holder skipped; the entrypoint cannot stream", "entrypoint_id", entrypointID)
+
 		return
 	}
 
-	go h.acquire(generation, entrypoint)
+	go h.acquire(generation, entrypoint, clip)
 }
 
-func (h *ringHolder) acquire(generation uint64, entrypoint config.Entrypoint) {
+// acquire opens the ring's stream and records it in clip, or in a new clip
+// when clip is nil.
+func (h *ringHolder) acquire(generation uint64, entrypoint config.Entrypoint, clip ringClip) {
 	startupCtx, cancel := context.WithTimeout(context.Background(), ringHolderStartupTimeout)
 	defer cancel()
 
-	clip := h.startClip(entrypoint.ID)
+	if clip == nil {
+		clip = h.startClip(entrypoint.ID)
+	}
+
+	// A clip carried into a repeated call outlives the first call's stream:
+	// only the end of the stream it records from now on ends it.
+	var streamOver atomic.Bool
+
+	streamEnded := func() {
+		if !streamOver.Load() {
+			clip.Close()
+		}
+	}
 	events := media.SourceEvents{
 		VideoRTP:  clip.VideoRTP,
-		RemoteBYE: clip.Close,
-		Failed:    func(error) { clip.Close() },
+		RemoteBYE: streamEnded,
+		Failed:    func(error) { streamEnded() },
 	}
 
 	lease, err := h.coordinator.AcquireRingingPreview(context.Background(), startupCtx, entrypoint, events)
@@ -136,7 +193,7 @@ func (h *ringHolder) acquire(generation uint64, entrypoint config.Entrypoint) {
 	h.mu.Lock()
 	current := h.generation == generation
 	if current {
-		h.lease, h.clip = lease, clip
+		h.lease, h.clip, h.clipStreamOver = lease, clip, &streamOver
 	}
 	h.mu.Unlock()
 
@@ -239,7 +296,7 @@ func (h *ringHolder) release() {
 	h.mu.Lock()
 	h.generation++
 	lease, clip := h.lease, h.clip
-	h.lease, h.clip = nil, nil
+	h.lease, h.clip, h.clipStreamOver = nil, nil, nil
 	h.mu.Unlock()
 
 	if clip != nil {
@@ -249,6 +306,86 @@ func (h *ringHolder) release() {
 	if lease != nil {
 		h.coordinator.Leave(lease)
 	}
+}
+
+// end follows the end of a ring call before its answer. When the entrypoint
+// has ignore_repeat_ring, its street panel may have ended the call itself and
+// be about to call again for the same visitor, so the clip is paused rather
+// than closed for h.repeatWindow: see repeatCall.
+func (h *ringHolder) end() {
+	h.mu.Lock()
+	clip, ring := h.clip, h.ring
+	if clip == nil || !h.ignoresRepeat(ring) {
+		h.mu.Unlock()
+		h.release()
+
+		return
+	}
+
+	h.generation++
+	lease, streamOver := h.lease, h.clipStreamOver
+	h.lease, h.clip, h.clipStreamOver = nil, nil, nil
+	previous, _, _ := h.unpark()
+	h.parked, h.parkedAt = clip, ring
+	h.parkTimer = time.AfterFunc(h.repeatWindow, func() { h.closeParked(clip) })
+	h.mu.Unlock()
+
+	if previous != nil {
+		previous.Close()
+	}
+
+	streamOver.Store(true)
+	clip.Pause()
+
+	if lease != nil {
+		h.coordinator.Leave(lease)
+	}
+}
+
+// repeatCall is told by the repeat ring guard, just before the call reaches
+// the holder, that the incoming call is a street panel's repeated call, and
+// whether it goes on as the first one (merged) or is declined.
+func (h *ringHolder) repeatCall(merged bool) {
+	h.mu.Lock()
+	h.resume = merged && h.parked != nil
+	h.mu.Unlock()
+}
+
+// unpark takes the parked clip, if any, off the holder. h.mu must be held.
+func (h *ringHolder) unpark() (ringClip, core.EntrypointID, bool) {
+	clip, at, resume := h.parked, h.parkedAt, h.resume
+	if h.parkTimer != nil {
+		h.parkTimer.Stop()
+	}
+
+	h.parked, h.parkedAt, h.parkTimer, h.resume = nil, "", nil, false
+
+	return clip, at, resume
+}
+
+// closeParked ends a parked clip whose street panel did not call again.
+func (h *ringHolder) closeParked(clip ringClip) {
+	h.mu.Lock()
+	if h.parked != clip {
+		h.mu.Unlock()
+		return
+	}
+
+	h.unpark()
+	h.mu.Unlock()
+
+	clip.Close()
+}
+
+// ignoresRepeat reports whether the entrypoint has ignore_repeat_ring.
+func (h *ringHolder) ignoresRepeat(id core.EntrypointID) bool {
+	for _, entrypoint := range h.entrypoints() {
+		if core.EntrypointID(entrypoint.ID) == id {
+			return entrypoint.IgnoreRepeatRing
+		}
+	}
+
+	return false
 }
 
 func (h *ringHolder) entrypoint(id core.EntrypointID) (config.Entrypoint, bool) {

@@ -538,3 +538,230 @@ func TestRingClipRecorderWritesARetargetedClipForTheEntrypointThatRang(t *testin
 	other.Close()
 	waitClipDone(t, other)
 }
+
+func TestClipWriterJoinsALaterSegmentRightAfterTheLastFrame(t *testing.T) {
+	writer := newTestClipWriter(t)
+	startTestClip(t, writer, 0)
+
+	for i := uint32(1); i < 10; i++ {
+		writer.accessUnit(i*testClipFrame, [][]byte{testClipSlice})
+	}
+
+	writer.startSegment(1)
+
+	// The new stream's slices before its IDR, and its timestamps, are its own.
+	if writer.accessUnit(500000, [][]byte{testClipSlice}) || len(writer.samples) != 10 {
+		t.Fatalf("samples = %d, want 10: a slice before the IDR is left out", len(writer.samples))
+	}
+
+	if writer.accessUnit(500000+testClipFrame, [][]byte{testClipSPS, testClipPPS, testClipIDR}) {
+		t.Fatal("the clip ended on the repeated call's IDR")
+	}
+
+	writer.accessUnit(500000+2*testClipFrame, [][]byte{testClipSlice})
+
+	if len(writer.samples) != 12 || writer.samples[10].pts != 10*testClipFrame || !writer.samples[10].idr ||
+		writer.samples[11].pts != 11*testClipFrame || writer.calls != 1 {
+		t.Fatalf("samples = %+v, calls = %d; want the IDR at %d and a slice after it, one call joined",
+			writer.samples[9:], writer.calls, 10*testClipFrame)
+	}
+}
+
+func TestClipWriterLetsAMergedClipLastThirtySeconds(t *testing.T) {
+	writer := newTestClipWriter(t)
+	startTestClip(t, writer, 0)
+
+	for i := uint32(1); i < 10; i++ {
+		writer.accessUnit(i*ringClipTimescale, [][]byte{testClipSlice})
+	}
+
+	writer.startSegment(1)
+	writer.accessUnit(0, [][]byte{testClipSPS, testClipPPS, testClipIDR})
+
+	for i := uint32(1); i < 20; i++ {
+		if writer.accessUnit(i*ringClipTimescale, [][]byte{testClipSlice}) {
+			t.Fatalf("the merged clip ended at %d s", 10+i)
+		}
+	}
+
+	if !writer.accessUnit(20*ringClipTimescale, [][]byte{testClipSlice}) {
+		t.Fatal("the merged clip did not end at 30 s")
+	}
+
+	if got := writer.duration(); got != 30*time.Second {
+		t.Fatalf("duration = %v, want 30s", got)
+	}
+}
+
+func TestClipWriterHandsALaterSegmentInAnotherFormatToASuccessor(t *testing.T) {
+	writer := newTestClipWriter(t)
+	startTestClip(t, writer, 0)
+	writer.accessUnit(testClipFrame, [][]byte{testClipSlice})
+	writer.startSegment(1)
+
+	other := bytes.Clone(testClipSPS)
+	other[len(other)-1] ^= 0xff
+	unit := [][]byte{other, testClipPPS, testClipIDR}
+
+	if !writer.accessUnit(90000, unit) || !writer.formatChanged || len(writer.samples) != 2 {
+		t.Fatalf("formatChanged = %v, samples = %d; want the writer over with its 2 samples", writer.formatChanged, len(writer.samples))
+	}
+
+	next := writer.successor()
+	if next.accessUnit(90000, unit) || !next.started || !bytes.Equal(next.sps, other) || len(next.samples) != 1 || next.segment != 1 {
+		t.Fatalf("successor started = %v, samples = %d, segment = %d; want it started on the new SPS", next.started, len(next.samples), next.segment)
+	}
+}
+
+// feedTestClipFrom is feedTestClip with timestamps from first.
+func feedTestClipFrom(clip *RingClip, frames int, first uint32) {
+	var sequence uint16
+
+	send := func(timestamp uint32, marker bool, payload []byte) {
+		sequence++
+		clip.VideoRTP(&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: sequence, Timestamp: timestamp, Marker: marker}, Payload: payload})
+	}
+
+	send(first, false, testClipSPS)
+	send(first, false, testClipPPS)
+	send(first, true, testClipIDR)
+
+	for i := 1; i < frames; i++ {
+		send(first+uint32(i)*testClipFrame, true, testClipSlice) // #nosec G115 -- small test values.
+	}
+}
+
+// waitClipQueueEmpty waits for the clip to take every queued packet.
+func waitClipQueueEmpty(t *testing.T, clip *RingClip) {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(clip.packets) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the clip never took its packets")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestRingClipGoesOnThroughARepeatedCall(t *testing.T) {
+	recorder := NewRingClipRecorder(t.TempDir(), nil)
+	saved := make(chan struct{}, 4)
+	recorder.SetOnSaved(func() { saved <- struct{}{} })
+
+	clip := recorder.Start("main")
+	feedTestClipFrom(clip, 60, 1000)
+	waitClipQueueEmpty(t, clip)
+
+	clip.Pause()
+	// What comes between the two calls is not the visit's.
+	feedTestClipFrom(clip, 30, 50000)
+
+	if !clip.Resume() {
+		t.Fatal("Resume refused an open clip")
+	}
+
+	feedTestClipFrom(clip, 60, 7000000)
+	clip.Close()
+	waitClipDone(t, clip)
+
+	if len(saved) != 1 {
+		t.Fatalf("saved %d clips, want 1", len(saved))
+	}
+
+	file, _, err := recorder.Open("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close() //nolint:errcheck // test cleanup
+
+	var presentation pmp4.Presentation
+	if err := presentation.Unmarshal(file); err != nil {
+		t.Fatal(err)
+	}
+
+	samples := presentation.Tracks[0].Samples
+	if len(samples) != 120 || samples[60].IsNonSyncSample {
+		t.Fatalf("saved clip has %d samples, want 120 with an IDR at 60", len(samples))
+	}
+
+	for i, sample := range samples[:len(samples)-1] {
+		if sample.Duration != testClipFrame {
+			t.Fatalf("sample %d lasts %d, want %d: no gap between the calls", i, sample.Duration, testClipFrame)
+		}
+	}
+}
+
+func TestRingClipCannotResumeOnceClosed(t *testing.T) {
+	recorder := NewRingClipRecorder(t.TempDir(), nil)
+
+	clip := recorder.Start("main")
+	clip.Pause()
+	clip.Close()
+
+	if clip.Resume() {
+		t.Fatal("Resume took a closed clip")
+	}
+
+	waitClipDone(t, clip)
+
+	var nilClip *RingClip
+	nilClip.Pause()
+
+	if nilClip.Resume() {
+		t.Fatal("Resume took a nil clip")
+	}
+}
+
+func TestRingClipSavesARepeatedCallInAnotherFormatApart(t *testing.T) {
+	recorder := NewRingClipRecorder(t.TempDir(), nil)
+	saved := make(chan struct{}, 4)
+	recorder.SetOnSaved(func() { saved <- struct{}{} })
+
+	clip := recorder.Start("main")
+	feedTestClipFrom(clip, 60, 0)
+	waitClipQueueEmpty(t, clip)
+	clip.Pause()
+	clip.Resume()
+
+	other := bytes.Clone(testClipSPS)
+	other[len(other)-1] ^= 0xff
+
+	var sequence uint16
+
+	send := func(timestamp uint32, payload []byte) {
+		sequence++
+		clip.VideoRTP(&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: sequence, Timestamp: timestamp, Marker: true}, Payload: payload})
+	}
+
+	send(0, other)
+	send(0, testClipPPS)
+	send(0, testClipIDR)
+
+	for i := uint32(1); i < 45; i++ {
+		send(i*testClipFrame, testClipSlice)
+	}
+
+	clip.Close()
+	waitClipDone(t, clip)
+
+	if len(saved) != 2 {
+		t.Fatalf("saved %d clips, want the first call's and then the repeated call's", len(saved))
+	}
+
+	file, _, err := recorder.Open("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close() //nolint:errcheck // test cleanup
+
+	var presentation pmp4.Presentation
+	if err := presentation.Unmarshal(file); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := len(presentation.Tracks[0].Samples); n != 45 {
+		t.Fatalf("last clip has %d samples, want the repeated call's 45", n)
+	}
+}

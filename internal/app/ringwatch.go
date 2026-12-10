@@ -268,6 +268,18 @@ type ringTimelineClip struct {
 	seen  atomic.Bool
 }
 
+// Resume carries the clip into a repeated call, a ring of its own whose first
+// video packet is stamped too.
+func (c *ringTimelineClip) Resume() bool {
+	if !c.ringClip.Resume() {
+		return false
+	}
+
+	c.seen.Store(false)
+
+	return true
+}
+
 func (c *ringTimelineClip) VideoRTP(packet *rtp.Packet) {
 	if c.seen.CompareAndSwap(false, true) {
 		c.watch.record(func(t *ringTimeline, offset time.Duration) {

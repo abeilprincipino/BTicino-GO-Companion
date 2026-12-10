@@ -279,3 +279,51 @@ func TestRepeatRingReportsTheRepeatedCallWhenTheDeclineFails(t *testing.T) {
 		t.Fatalf("events = %v, want the repeated call reported", events)
 	}
 }
+
+func TestRepeatRingTellsTheObserverOfEachRepeatedCall(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		unlock bool
+		want   []bool
+	}{
+		{name: "merged", want: []bool{true}},
+		{name: "declined after the door opened", unlock: true, want: []bool{false}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newRepeatRingHarness(t)
+
+			var observed []bool
+
+			h.guard.setRepeatObserver(func(merged bool) { observed = append(observed, merged) })
+
+			h.ring("d1")
+
+			if test.unlock {
+				h.guard.observeFrame("*8*19*21##")
+			}
+
+			h.panelEnd("d1")
+
+			if len(observed) != 0 {
+				t.Fatalf("observed %v before the repeated call", observed)
+			}
+
+			h.ring("d2")
+
+			if len(observed) != len(test.want) || observed[0] != test.want[0] {
+				t.Fatalf("observed %v, want %v", observed, test.want)
+			}
+
+			// A ring after the window is not a repeated call.
+			h.panelEnd("d2")
+			h.guard.mu.Lock()
+			h.guard.now = func() time.Time { return time.Now().Add(time.Hour) }
+			h.guard.mu.Unlock()
+			h.ring("d3")
+
+			if len(observed) != len(test.want) {
+				t.Fatalf("observed %v, want only %v", observed, test.want)
+			}
+		})
+	}
+}
