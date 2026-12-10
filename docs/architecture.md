@@ -308,7 +308,9 @@ reports ownership back as `preview.started` / `preview.stopped`.
   picture exists.
 - **Ring clip** ([`ringclip.go`](../internal/media/ringclip.go)): the first ≤15 s of video of every ring,
   written as MP4 to `clips/ring/<id>.mp4` (8 MB cap, skipped when flash is short)
-  ([ring clip](superpowers/specs/2026-10-26-ring-clip-design.md)).
+  ([ring clip](superpowers/specs/2026-10-26-ring-clip-design.md)). For an entrypoint with
+  `ignore_repeat_ring`, a repeated call that goes on as the first one goes on in the same clip, up
+  to 30 s in all ([repeated call](superpowers/specs/2026-11-22-repeat-ring-design.md)).
 
 The device's GStreamer is 1.12.4: a pipeline must not put a partial caps filter right after a
 caps-less `fdsrc`, and every `gst-launch` stderr must reach the log.

@@ -46,8 +46,12 @@ type repeatRingGuard struct {
 	entrypoints func() []config.Entrypoint
 	publication repeatRingPublication
 	hangup      func(context.Context) error
-	now         func() time.Time
-	logger      *slog.Logger
+	// observeRepeat, when set, hears of a repeated call just before the call
+	// goes on, and whether it is merged with the first one: the ring holder
+	// carries the first call's clip into it.
+	observeRepeat func(merged bool)
+	now           func() time.Time
+	logger        *slog.Logger
 
 	mu sync.Mutex
 	// ringing, answered and unlocked follow the ring call on the bus:
@@ -75,6 +79,12 @@ func newRepeatRingGuard(entrypoints func() []config.Entrypoint, publication repe
 		logger:      logger.With("component", "repeat_ring"),
 		unlocked:    map[string]bool{},
 	}
+}
+
+// setRepeatObserver sets the function that hears of each repeated call. Call
+// it before the guard sees any event.
+func (g *repeatRingGuard) setRepeatObserver(observe func(merged bool)) {
+	g.observeRepeat = observe
 }
 
 // observeFrame takes every OpenWebNet frame, before the events it maps to.
@@ -199,6 +209,10 @@ func (g *repeatRingGuard) routeCalls(next func(core.Event)) func(core.Event) {
 		g.declining = g.opened
 		decline, entrypoint := g.declining, g.entrypoint
 		g.mu.Unlock()
+
+		if g.observeRepeat != nil {
+			g.observeRepeat(!decline)
+		}
 
 		next(event)
 
