@@ -37,8 +37,8 @@ Home Assistant reports a second ring.
 - **The panel calls again within the window, and the door was not opened.** The call
   goes on. The hold is released without the events of the end and the restart
   (`ring.cleared`, `call.incoming_ended`, `ring.started`, `call.incoming`), so to the
-  clients the first call never ended. The ring holder still opens a new stream, so
-  the ring clip is that of the second call.
+  clients the first call never ended. The ring holder still opens a new stream, but
+  the visit stays one clip (added 2026-12-10, see below).
 - **The door was opened.** The guard ends the new call the way
   `POST /api/v3/call/hangup` does (bus call end, then 603), and releases the hold when
   the bus clears the ring. The events of the repeated call are dropped, and the first
@@ -55,3 +55,25 @@ Home Assistant reports a second ring.
 - A neighbour opening the same door during the call counts as opening it.
 - Calls the indoor unit ended are not followed. The logs show no repeated call after
   one of them; if one shows up, the guard can follow mode 4 ends too.
+
+## One clip for the visit (2026-12-10)
+
+Before this, the repeated call's stream started a clip of its own, so a visit left two
+clips, and Home Assistant, which archives every clip, kept both. Now:
+
+- When an unanswered ring of an entrypoint with `ignore_repeat_ring` ends
+  (`IncomingCallEnded`), the ring holder leaves the stream but only pauses the clip
+  (`RingClip.Pause`) for `repeatRingWindow`. The end of that stream no longer closes it.
+- Just before the repeated call reaches the holder, the guard tells it whether that call
+  goes on (`setRepeatObserver`). If it does, the holder resumes the paused clip
+  (`RingClip.Resume`) and feeds it the new stream. Otherwise (a declined repeat, another
+  ring, or no call within the window) the paused clip is closed and saved as before.
+- The clip writer takes the new stream as a segment: a fresh depacketizer, then the first
+  IDR placed right after the last frame of the first call. The 4 s or so with no video
+  between the two streams is left out. A merged clip may last 30 s instead of 15 s.
+- If the new stream has other parameter sets (SPS/PPS), which one MP4 track cannot carry,
+  the first call's clip is saved and the repeated call is recorded as a clip of its own.
+- The clip keeps the first call's start as its recording time, so Home Assistant sees one
+  clip. The clip of a guarded entrypoint's ring that is not repeated is saved
+  `repeatRingWindow` later than before.
+

@@ -90,11 +90,27 @@ type fakeRingClip struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 	target    atomic.Value
+	paused    atomic.Bool
+	resumed   atomic.Int32
 }
 
 func (c *fakeRingClip) VideoRTP(*rtp.Packet)         { c.packets.Add(1) }
 func (c *fakeRingClip) Retarget(entrypointID string) { c.target.Store(entrypointID) }
 func (c *fakeRingClip) Close()                       { c.closeOnce.Do(func() { close(c.closed) }) }
+func (c *fakeRingClip) Pause()                       { c.paused.Store(true) }
+
+func (c *fakeRingClip) Resume() bool {
+	select {
+	case <-c.closed:
+		return false
+	default:
+	}
+
+	c.paused.Store(false)
+	c.resumed.Add(1)
+
+	return true
+}
 
 type fakeClipStarter struct {
 	started chan *fakeRingClip
@@ -115,6 +131,7 @@ var holderEntrypoints = []config.Entrypoint{
 	{ID: "main", Capabilities: config.Capabilities{Stream: true}},
 	{ID: "gate", Capabilities: config.Capabilities{Unlock: true}},
 	{ID: "side", DevAddr: "213", Capabilities: config.Capabilities{Stream: true, Ring: true}},
+	{ID: "panel", DevAddr: "21", IgnoreRepeatRing: true, Capabilities: config.Capabilities{Stream: true, Ring: true}},
 }
 
 func newTestRingHolder(coordinator *fakeHolderCoordinator) *ringHolder {
@@ -489,5 +506,154 @@ func waitClipTarget(t *testing.T, clip *fakeRingClip, want string) {
 		}
 
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// newRepeatTestRingHolder is a holder whose parked clips wait window.
+func newRepeatTestRingHolder(coordinator *fakeHolderCoordinator, clips *fakeClipStarter, window time.Duration) *ringHolder {
+	holder := newTestRingHolderWithClips(coordinator, clips)
+	holder.repeatWindow = window
+
+	return holder
+}
+
+// ringAndStream plays a ring of entrypoint and waits for its stream.
+func ringAndStream(t *testing.T, route func(core.Event), coordinator *fakeHolderCoordinator, dialog core.DialogID, entrypoint core.EntrypointID) media.SourceEvents {
+	t.Helper()
+
+	route(core.IncomingCallStarted{DialogID: dialog, EntrypointID: entrypoint})
+
+	var events media.SourceEvents
+
+	select {
+	case events = <-coordinator.events:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the ring holder never asked for the stream")
+	}
+
+	waitAcquired(t, coordinator)
+	// acquire keeps the lease right after the coordinator returns it.
+	time.Sleep(20 * time.Millisecond)
+
+	return events
+}
+
+func assertClipOpen(t *testing.T, clip *fakeRingClip) {
+	t.Helper()
+
+	select {
+	case <-clip.closed:
+		t.Fatal("the clip was closed")
+	default:
+	}
+}
+
+func TestRingHolderCarriesTheClipIntoARepeatedCall(t *testing.T) {
+	coordinator := newFakeHolderCoordinator()
+	clips := newFakeClipStarter()
+	holder := newRepeatTestRingHolder(coordinator, clips, time.Hour)
+	route := holder.route(func(core.Event) {})
+
+	firstEvents := ringAndStream(t, route, coordinator, "d1", "panel")
+	clip := waitClip(t, clips)
+
+	route(core.IncomingCallEnded{DialogID: "d1", Reason: core.CallEndReasonCancelled})
+	waitLeft(t, coordinator.left)
+
+	if !clip.paused.Load() {
+		t.Fatal("the clip was not paused at the panel's end of the call")
+	}
+
+	// The first stream's end after the holder left it is not the clip's.
+	firstEvents.RemoteBYE()
+	assertClipOpen(t, clip)
+
+	holder.repeatCall(true)
+	secondEvents := ringAndStream(t, route, coordinator, "d2", "panel")
+
+	select {
+	case extra := <-clips.started:
+		t.Fatalf("a new clip %p was started for the repeated call", extra)
+	default:
+	}
+
+	if clip.resumed.Load() != 1 || clip.paused.Load() {
+		t.Fatalf("resumed = %d, paused = %v; want the clip resumed once", clip.resumed.Load(), clip.paused.Load())
+	}
+
+	secondEvents.VideoRTP(&rtp.Packet{})
+
+	if clip.packets.Load() != 1 {
+		t.Fatal("the repeated call's video did not reach the clip")
+	}
+
+	route(core.CallDeclined{DialogID: "d2"})
+	waitClipClosed(t, clip)
+}
+
+func TestRingHolderClosesAParkedClipWhenThePanelDoesNotCallAgain(t *testing.T) {
+	coordinator := newFakeHolderCoordinator()
+	clips := newFakeClipStarter()
+	route := newRepeatTestRingHolder(coordinator, clips, 500*time.Millisecond).route(func(core.Event) {})
+
+	ringAndStream(t, route, coordinator, "d1", "panel")
+	clip := waitClip(t, clips)
+
+	route(core.IncomingCallEnded{DialogID: "d1", Reason: core.CallEndReasonCancelled})
+	assertClipOpen(t, clip)
+	waitClipClosed(t, clip)
+}
+
+func TestRingHolderStartsANewClipForADeclinedRepeatedCall(t *testing.T) {
+	coordinator := newFakeHolderCoordinator()
+	clips := newFakeClipStarter()
+	holder := newRepeatTestRingHolder(coordinator, clips, time.Hour)
+	route := holder.route(func(core.Event) {})
+
+	ringAndStream(t, route, coordinator, "d1", "panel")
+	first := waitClip(t, clips)
+
+	route(core.IncomingCallEnded{DialogID: "d1", Reason: core.CallEndReasonCancelled})
+	holder.repeatCall(false)
+	ringAndStream(t, route, coordinator, "d2", "panel")
+
+	waitClipClosed(t, first)
+
+	if second := waitClip(t, clips); second == first || first.resumed.Load() != 0 {
+		t.Fatal("the declined repeated call took the first call's clip")
+	}
+}
+
+func TestRingHolderStartsANewClipForAnotherRingWhileParked(t *testing.T) {
+	coordinator := newFakeHolderCoordinator()
+	clips := newFakeClipStarter()
+	route := newRepeatTestRingHolder(coordinator, clips, time.Hour).route(func(core.Event) {})
+
+	ringAndStream(t, route, coordinator, "d1", "panel")
+	first := waitClip(t, clips)
+
+	route(core.IncomingCallEnded{DialogID: "d1", Reason: core.CallEndReasonCancelled})
+	ringAndStream(t, route, coordinator, "d2", "side")
+
+	waitClipClosed(t, first)
+
+	if second := waitClip(t, clips); second == first {
+		t.Fatal("another ring took the parked clip")
+	}
+}
+
+func TestRingHolderClosesTheClipAtOnceWithoutIgnoreRepeatRing(t *testing.T) {
+	coordinator := newFakeHolderCoordinator()
+	clips := newFakeClipStarter()
+	route := newRepeatTestRingHolder(coordinator, clips, time.Hour).route(func(core.Event) {})
+
+	ringAndStream(t, route, coordinator, "d1", "main")
+	clip := waitClip(t, clips)
+
+	route(core.IncomingCallEnded{DialogID: "d1", Reason: core.CallEndReasonCancelled})
+	waitClipClosed(t, clip)
+
+	if clip.paused.Load() {
+		t.Fatal("the clip of an entrypoint without ignore_repeat_ring was paused")
 	}
 }

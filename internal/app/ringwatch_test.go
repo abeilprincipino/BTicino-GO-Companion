@@ -249,4 +249,28 @@ type nopRingClip struct{}
 
 func (nopRingClip) VideoRTP(*rtp.Packet) {}
 func (nopRingClip) Retarget(string)      {}
+func (nopRingClip) Pause()               {}
+func (nopRingClip) Resume() bool         { return false }
 func (nopRingClip) Close()               {}
+
+func TestRingTimelineClipStampsTheRepeatedCallsFirstPacketToo(t *testing.T) {
+	watch, _ := newTestRingWatch(5 * time.Second)
+	inner := &fakeRingClip{closed: make(chan struct{})}
+	clip, ok := watch.clip(inner).(*ringTimelineClip)
+
+	if !ok {
+		t.Fatal("watch.clip did not wrap the clip")
+	}
+
+	clip.VideoRTP(&rtp.Packet{})
+
+	if !clip.seen.Load() || !clip.Resume() || clip.seen.Load() || inner.resumed.Load() != 1 {
+		t.Fatal("Resume did not reach the clip or did not rearm the first packet's stamp")
+	}
+
+	inner.Close()
+
+	if clip.Resume() {
+		t.Fatal("Resume took a closed clip")
+	}
+}

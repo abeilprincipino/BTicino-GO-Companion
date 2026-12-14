@@ -166,6 +166,7 @@ func run(
 	// the report of a street panel that calls twice for one visitor.
 	repeatRing := newRepeatRingGuard(func() []config.Entrypoint { return configStore.Snapshot().Companion.Entrypoints },
 		publisher, runtime.calls.Hangup, logger)
+	repeatRing.setRepeatObserver(holder.repeatCall)
 	runtime.calls.SetEvents(eventSinkFunc(repeatRing.routeCalls(routeRingingPreview(runtime.rtspServer.Coordinator(), holder.route(applyEvent)))))
 	runtime.snapshots.SetRingLabel(holder.ringLabel)
 

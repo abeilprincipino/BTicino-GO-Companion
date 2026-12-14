@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,6 +29,10 @@ const (
 	ringClipPacketBufferSize = 256
 	ringClipTimescale        = 90000
 	ringClipMaxTicks         = int64(ringClipMaxDuration/time.Second) * ringClipTimescale
+	// ringClipMergedMaxDuration bounds a clip that goes on through a repeated
+	// call (see RingClip.Resume): the first call alone takes about 7 s of it.
+	ringClipMergedMaxDuration = 30 * time.Second
+	ringClipMergedMaxTicks    = int64(ringClipMergedMaxDuration/time.Second) * ringClipTimescale
 	// ringClipDefaultSampleDuration is 1/30 s, the length given to the only
 	// sample of a one-sample clip.
 	ringClipDefaultSampleDuration = 3000
@@ -59,11 +64,21 @@ type RingClip struct {
 	mu           sync.Mutex
 	entrypointID string
 	path         string
-	packets      chan *rtp.Packet
-	closeOnce    sync.Once
-	closed       chan struct{}
+	packets      chan clipPacket
+	// segment counts the streams the clip has taken video from, less one;
+	// paused drops the video between two of them. See Pause and Resume.
+	segment   atomic.Uint32
+	paused    atomic.Bool
+	closeOnce sync.Once
+	closed    chan struct{}
 	// done is closed once the clip is written or discarded.
 	done chan struct{}
+}
+
+// clipPacket is a video packet and the segment of the clip it belongs to.
+type clipPacket struct {
+	segment uint32
+	packet  *rtp.Packet
 }
 
 // NewRingClipRecorder keeps the clips below dir and removes the temporary files
@@ -110,7 +125,7 @@ func (r *RingClipRecorder) Start(entrypointID string) *RingClip {
 
 	clip := &RingClip{
 		recorder: r, entrypointID: entrypointID, path: path,
-		packets: make(chan *rtp.Packet, ringClipPacketBufferSize),
+		packets: make(chan clipPacket, ringClipPacketBufferSize),
 		closed:  make(chan struct{}), done: make(chan struct{}),
 	}
 
@@ -204,10 +219,44 @@ func (c *RingClip) VideoRTP(packet *rtp.Packet) {
 	default:
 	}
 
+	if c.paused.Load() {
+		return
+	}
+
 	select {
-	case c.packets <- packet.Clone():
+	case c.packets <- clipPacket{segment: c.segment.Load(), packet: packet.Clone()}:
 	default:
 	}
+}
+
+// Pause makes the clip drop the video until Resume: the call it records has
+// ended, but the street panel may call again at once for the same visitor.
+// Close still ends a paused clip.
+func (c *RingClip) Pause() {
+	if c != nil {
+		c.paused.Store(true)
+	}
+}
+
+// Resume makes a paused clip take the video of the repeated call's stream: it
+// goes on with that stream's first IDR right after the last frame of the
+// first call, so one visit is one clip. It reports false when the clip is
+// over, and then the repeated call needs a clip of its own.
+func (c *RingClip) Resume() bool {
+	if c == nil {
+		return false
+	}
+
+	select {
+	case <-c.closed:
+		return false
+	default:
+	}
+
+	c.segment.Add(1)
+	c.paused.Store(false)
+
+	return true
 }
 
 // Retarget makes the clip entrypointID's: its ring turned out to be that
@@ -245,7 +294,7 @@ func (c *RingClip) Close() {
 
 func (c *RingClip) run(writer *clipWriter) {
 	defer close(c.done)
-	defer c.finish(writer)
+	defer func() { c.finish(writer) }()
 
 	var firstPacket time.Time
 
@@ -257,7 +306,7 @@ func (c *RingClip) run(writer *clipWriter) {
 			}
 
 			started := writer.started
-			if writer.push(packet) {
+			if c.push(&writer, packet) {
 				return
 			}
 
@@ -271,7 +320,7 @@ func (c *RingClip) run(writer *clipWriter) {
 			for {
 				select {
 				case packet := <-c.packets:
-					if writer.push(packet) {
+					if c.push(&writer, packet) {
 						return
 					}
 				default:
@@ -280,6 +329,34 @@ func (c *RingClip) run(writer *clipWriter) {
 			}
 		}
 	}
+}
+
+// push feeds a packet to the writer and reports whether the clip is over. When
+// the repeated call's stream comes in another format, which one track cannot
+// carry, the first call's clip is saved and the repeated call goes on as a clip
+// of its own.
+func (c *RingClip) push(writer **clipWriter, packet clipPacket) bool {
+	current := *writer
+	if packet.segment != current.segment {
+		current.startSegment(packet.segment)
+	}
+
+	if !current.push(packet.packet) {
+		return false
+	}
+
+	if !current.formatChanged {
+		return true
+	}
+
+	entrypointID, _ := c.target()
+	c.recorder.logger.Debug("ring clip not merged; the repeated call's video has another format", "entrypoint_id", entrypointID)
+
+	next := current.successor()
+	c.save(current)
+	*writer = next
+
+	return next.accessUnit(current.lastTimestamp, current.lastAccessUnit)
 }
 
 func (c *RingClip) finish(writer *clipWriter) {
@@ -293,6 +370,13 @@ func (c *RingClip) finish(writer *clipWriter) {
 	}
 	recorder.mu.Unlock()
 
+	c.save(writer)
+}
+
+// save writes what writer recorded as the entrypoint's clip, or discards it
+// when it is too short.
+func (c *RingClip) save(writer *clipWriter) {
+	recorder := c.recorder
 	entrypointID, path := c.target()
 	duration := writer.duration()
 	if duration < ringClipMinDuration {
@@ -312,7 +396,7 @@ func (c *RingClip) finish(writer *clipWriter) {
 	}
 
 	recorder.logger.Debug("ring clip saved", "entrypoint_id", entrypointID, "duration", duration, "bytes", writer.size,
-		"rejected_packets", writer.rejectedPackets, "dropped_access_units", writer.droppedAccessUnits)
+		"calls", writer.calls+1, "rejected_packets", writer.rejectedPackets, "dropped_access_units", writer.droppedAccessUnits)
 
 	recorder.mu.Lock()
 	callback := recorder.onSaved
@@ -368,6 +452,23 @@ type clipWriter struct {
 	recordedAt     time.Time
 	samples        []clipSample
 	size           int
+	// segment is the segment of the clip (see RingClip.Resume) the writer
+	// takes video from. resuming is set from the start of a later segment
+	// until its first IDR, and segmentSPS and segmentPPS are the parameter
+	// sets seen in it meanwhile. base is the time in the clip of the
+	// segment's first timestamp, firstTimestamp, and maxTicks the length the
+	// clip may reach. calls counts the segments that joined the clip.
+	segment                uint32
+	resuming               bool
+	segmentSPS, segmentPPS []byte
+	base, maxTicks         int64
+	calls                  int
+	// formatChanged is set when a later segment's video has other parameter
+	// sets: the writer is over, and successor takes the segment on.
+	// lastTimestamp and lastAccessUnit are the access unit push decoded last.
+	formatChanged  bool
+	lastTimestamp  uint32
+	lastAccessUnit [][]byte
 	// rejectedPackets counts packets the depacketizer refused with an error
 	// other than a request for more packets; droppedAccessUnits counts access
 	// units left out of the clip. Both help to bring up a new intercom.
@@ -387,7 +488,48 @@ func newClipWriter() (*clipWriter, error) {
 		return nil, fmt.Errorf("init H.264 depacketizer: %w", err)
 	}
 
-	return &clipWriter{decoder: decoder}, nil
+	return &clipWriter{decoder: decoder, maxTicks: ringClipMaxTicks}, nil
+}
+
+// startSegment makes the writer take the video of another stream: a new
+// depacketizer, and, once the clip has started, the wait for an IDR.
+func (w *clipWriter) startSegment(segment uint32) {
+	w.segment = segment
+
+	decoder := &rtph264.Decoder{PacketizationMode: 1}
+	if err := decoder.Init(); err == nil {
+		w.decoder = decoder
+	}
+
+	if w.started {
+		w.resuming = true
+		w.segmentSPS, w.segmentPPS = nil, nil
+	}
+}
+
+// successor is a new writer for the segment this one could not take: it
+// starts from the access unit that showed the change.
+func (w *clipWriter) successor() *clipWriter {
+	next := &clipWriter{decoder: w.decoder, segment: w.segment, sps: w.sps, pps: w.pps, maxTicks: ringClipMaxTicks}
+	if w.segmentSPS != nil {
+		next.sps = w.segmentSPS
+	}
+
+	if w.segmentPPS != nil {
+		next.pps = w.segmentPPS
+	}
+
+	return next
+}
+
+// end is the time in the clip right after its last sample.
+func (w *clipWriter) end() int64 {
+	n := len(w.samples)
+	if n == 0 {
+		return 0
+	}
+
+	return w.samples[n-1].pts + w.sampleDuration(n-1)
 }
 
 // push adds a packet and reports whether the clip is complete.
@@ -402,6 +544,8 @@ func (w *clipWriter) push(packet *rtp.Packet) bool {
 
 		return false
 	}
+
+	w.lastTimestamp, w.lastAccessUnit = packet.Timestamp, accessUnit
 
 	return w.accessUnit(packet.Timestamp, accessUnit)
 }
@@ -450,6 +594,10 @@ func (w *clipWriter) accessUnit(timestamp uint32, accessUnit [][]byte) bool {
 		w.started = true
 		w.firstTimestamp = timestamp
 		w.recordedAt = time.Now()
+	} else if w.resuming {
+		if !w.resume(timestamp, sps, pps, idr) {
+			return w.formatChanged
+		}
 	} else if sps != nil && !bytes.Equal(sps, w.sps) {
 		// The stream changed format: one track cannot carry both.
 		return true
@@ -461,8 +609,8 @@ func (w *clipWriter) accessUnit(timestamp uint32, accessUnit [][]byte) bool {
 	}
 
 	// A signed difference keeps the order across a timestamp wrap.
-	pts := int64(int32(timestamp - w.firstTimestamp)) // #nosec G115 -- intentional wrap-around.
-	if pts >= ringClipMaxTicks {
+	pts := w.base + int64(int32(timestamp-w.firstTimestamp)) // #nosec G115 -- intentional wrap-around.
+	if pts >= w.maxTicks {
 		return true
 	}
 
@@ -499,6 +647,36 @@ func (w *clipWriter) accessUnit(timestamp uint32, accessUnit [][]byte) bool {
 	return false
 }
 
+// resume waits, at the start of a later segment, for its first IDR, and
+// reports whether the access unit goes into the clip. That IDR comes right
+// after the clip's last frame: the gap between the two streams is left out.
+func (w *clipWriter) resume(timestamp uint32, sps, pps []byte, idr bool) bool {
+	if sps != nil {
+		w.segmentSPS = bytes.Clone(sps)
+	}
+
+	if pps != nil {
+		w.segmentPPS = bytes.Clone(pps)
+	}
+
+	if !idr {
+		w.droppedAccessUnits++
+		return false
+	}
+
+	if (w.segmentSPS != nil && !bytes.Equal(w.segmentSPS, w.sps)) || (w.segmentPPS != nil && !bytes.Equal(w.segmentPPS, w.pps)) {
+		w.formatChanged = true
+		return false
+	}
+
+	w.resuming = false
+	w.base, w.firstTimestamp = w.end(), timestamp
+	w.maxTicks = ringClipMergedMaxTicks
+	w.calls++
+
+	return true
+}
+
 // sampleDuration is the gap to the next sample; the last repeats the one before.
 func (w *clipWriter) sampleDuration(i int) int64 {
 	switch {
@@ -517,7 +695,7 @@ func (w *clipWriter) duration() time.Duration {
 		return 0
 	}
 
-	return ticksToDuration(w.samples[n-1].pts + w.sampleDuration(n-1))
+	return ticksToDuration(w.end())
 }
 
 // marshalTo writes the clip as an MP4 to dst.
@@ -525,7 +703,7 @@ func (w *clipWriter) marshalTo(dst io.Writer) error {
 	samples := make([]*pmp4.Sample, len(w.samples))
 	for i, sample := range w.samples {
 		samples[i] = &pmp4.Sample{
-			Duration:        uint32(w.sampleDuration(i)), // #nosec G115 -- bounded by ringClipMaxTicks.
+			Duration:        uint32(w.sampleDuration(i)), // #nosec G115 -- bounded by ringClipMergedMaxTicks.
 			IsNonSyncSample: !sample.idr,
 			PayloadSize:     uint32(len(sample.payload)), // #nosec G115 -- bounded by ringClipMaxBytes.
 			GetPayload:      func() ([]byte, error) { return sample.payload, nil },
